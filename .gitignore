@@ -1,0 +1,9 @@
+/data/
+.env*
+*.log
+*.safetensors
+*.py[cod]
+__pycache__/
+.DS_Store
+.venv/
+.ruff_cache/

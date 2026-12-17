@@ -1,0 +1,14 @@
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -528,6 +528,11 @@
+             self.embed_tokens = VocabParallelEmbedding(
+                 self.vocab_size, config.hidden_size
+             )
++            from vllm.model_executor.offloader import get_offloader
++
++            offloader = get_offloader()
++            if offloader.supports_tower_offload:
++                offloader.wrap_modules(iter([self.embed_tokens]), prefix=f"{prefix}.embed_tokens")
+         else:
+             self.embed_tokens = PPMissingLayer()
+ 
