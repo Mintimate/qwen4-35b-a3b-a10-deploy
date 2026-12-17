@@ -1,0 +1,21 @@
+--- a/vllm/v1/hisparse/backend.py
++++ b/vllm/v1/hisparse/backend.py
+@@ -62,12 +62,13 @@
+         self, source: torch.Tensor, destination: torch.Tensor, row_ids: torch.Tensor
+     ) -> None:
+         """Copy resident rows into staging without changing their payload format."""
+-        rows = row_ids.to(torch.long).clamp_min(0)
+         block_size = source.shape[1]
+-        payload = source[rows // block_size, rows % block_size]
+-        if payload.dtype != destination.dtype:
+-            payload = payload.contiguous().view(destination.dtype)
+-        destination.copy_(payload)
++        for start in range(0, row_ids.shape[0], 8192):
++            rows = row_ids[start:start + 8192].to(torch.long).clamp_min(0)
++            payload = source[rows // block_size, rows % block_size]
++            if payload.dtype != destination.dtype:
++                payload = payload.contiguous().view(destination.dtype)
++            destination[start:start + rows.shape[0]].copy_(payload)
+ 
+     def is_current_stream_capturing(self) -> bool:
+         raise NotImplementedError

@@ -1,0 +1,59 @@
+--- a/vllm/v1/hisparse/coordinator.py
++++ b/vllm/v1/hisparse/coordinator.py
+@@ -124,6 +124,7 @@
+                 assert not group.host_resident
+             if isinstance(manager, (HiSparseHotManager, HiSparseResidentManager)):
+                 manager.coordinator = self
++        self._resident_ids = frozenset(resident_group_ids)
+         self.resident_managers = tuple(resident_managers)
+         self.hot_managers = tuple(hot_managers)
+         self.host_manager: HiSparseSourceManager | None = None
+@@ -446,6 +447,10 @@
+             state.pinned_clean.difference_update(unpinned)
+             state.unpinned_pages.update(unpinned)
+             self.gpu_pool.unpin_blocks(released, self._reuse_watcher)
++            # Recycle readable host-backed copies before unique prefix state.
++            # Keep the normal unpin watchers and never recycle a referenced page.
++            if self.gpu_pool.enable_caching:
++                self.gpu_pool.deprioritize_blocks(released)
+ 
+     def _unpin_clean_pages(self, request_id: str, state: _HiSparseRequestState) -> None:
+         # Tail first, so a prefix loses its tail pages before its head.
+@@ -522,6 +527,28 @@
+         self.update_residency(request_id)
+         return True
+ 
++    def _has_device_headroom(self) -> bool:
++        """Exclude prefix-only blocks from the pressure decision, not admission."""
++        pool = self.gpu_pool
++        threshold = self.transition_watermark
++        if not pool.enable_caching:
++            return pool.get_num_free_blocks() >= threshold
++        # Include disposable resident copies up to the first protected state.
++        # Never change allocator ownership or count blocks past that boundary.
++        from vllm.v1.core.kv_cache_utils import get_group_id
++
++        if pool.get_num_free_blocks() < threshold:
++            return False
++        if threshold == 0:
++            return True
++        for i, block in enumerate(pool.free_block_queue.iter_blocks_after(None), 1):
++            key = block.block_hash
++            if key is not None and get_group_id(key) not in self._resident_ids:
++                return False
++            if i >= threshold:
++                return True
++        return False
++
+     def update_residency(self, request_id: str) -> None:
+         """Per-step residency policy for a scheduled request.
+ 
+@@ -537,7 +564,7 @@
+         self._adopt_pending_copies(request_id, state)
+         if not self._can_read_from_host(request_id):
+             if (
+-                self.gpu_pool.get_num_free_blocks() >= self.transition_watermark
++                self._has_device_headroom()
+                 and not self._fills_admission_window(request_id)
+             ):
+                 return

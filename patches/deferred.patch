@@ -1,0 +1,21 @@
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+@@ -1077,6 +1077,18 @@
+     def update_state_after_alloc(
+         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
+     ):
++        # Deferred HiSparse loads run from update_from_output after the
++        # schedule region closed. Release only the region opened by this call.
++        standalone = num_external_tokens > 0 and self._step_region is None
++        try:
++            return self._update_alloc_and_pin(request, blocks, num_external_tokens)
++        finally:
++            if standalone:
++                self._release_step()
++
++    def _update_alloc_and_pin(
++        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
++    ):
+         req_status = self._req_status[request.request_id]
+         # Include allocations made by other connectors in a MultiConnector.
+         # Full-attention prefix hits were touched, not allocated.

@@ -1,0 +1,84 @@
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
+@@ -246,7 +246,8 @@
+     @classmethod
+     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
+         if vllm_config.attention_config.hisparse_config is not None:
+-            return "BLHNC"
++            # Non-MLA QSA and the HiSparse main cache use token-major pages.
++            return "BLHNC" if vllm_config.model_config.use_mla else "BLNHC"
+         return "LBHNC"
+ 
+     def reset_cache(self) -> bool | None:
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py
+@@ -41,7 +41,8 @@
+     return tuple(
+         group_id
+         for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+-        if group.role is KVCacheGroupRole.HISPARSE_INDEXER
++        if not group.host_resident and group.prefix_cacheable
++        and (group.role is KVCacheGroupRole.HISPARSE_INDEXER or is_mamba_group(group))
+     )
+ 
+ 
+@@ -169,6 +170,15 @@
+         # so its size is the total, not a per-tensor share.
+         total_gpu_kv_bytes = kv_cache_config.kv_cache_tensors[0].size
+         worker_kv_bytes_per_block = total_gpu_kv_bytes // kv_cache_config.num_blocks
++    elif kv_cache_config.hisparse_host_num_blocks is not None:
++        # The device groups alias one pool. One CPU chunk holds one physical row.
++        sizes = {t.size for t in kv_cache_config.kv_cache_tensors if not t.host_resident}
++        if len(sizes) != 1 or kv_cache_config.num_blocks <= 0:
++            raise ValueError("Expected one HiSparse device slab")
++        size = sizes.pop()
++        if size % kv_cache_config.num_blocks or parallel_config.world_size != 1:
++            raise ValueError("This experiment requires one rank and integral rows")
++        worker_kv_bytes_per_block = size // kv_cache_config.num_blocks
+     elif kv_cache_config.num_blocks > 0:
+         worker_kv_bytes_per_block = sum(
+             group.page_size_bytes for _, group in selected_groups
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
+@@ -85,6 +85,41 @@
+         selected_groups = tuple(
+             kv_cache_config.kv_cache_groups[group_id] for group_id in selected_group_ids
+         )
++        if kv_cache_config.hisparse_host_num_blocks is not None:
++            # Only for the A10 HMA layout. All views must be rows of one slab.
++            n = kv_cache_config.num_blocks
++            sizes = {t.size for t in kv_cache_config.kv_cache_tensors if not t.host_resident}
++            if len(sizes) != 1 or len(selected_groups) != 32 or n <= 0:
++                raise ValueError(f"Unexpected tier layout: {sizes}, {len(selected_groups)} groups")
++            size = sizes.pop()
++            width = size // n
++            storage = None
++            for group in selected_groups:
++                for name in group.layer_names:
++                    raw = kv_caches[name]
++                    tensors = raw if isinstance(raw, (list, tuple)) else (raw,)
++                    for t in tensors:
++                        ref = group_kernel_blocks(t, n)
++                        slab = ref.untyped_storage()
++                        if storage is None:
++                            storage = slab
++                        if (slab.data_ptr() != storage.data_ptr() or slab.nbytes() < size
++                                or ref.stride(0) * ref.element_size() != width
++                                or ref.storage_offset() * ref.element_size() >= width):
++                            raise ValueError(f"Unexpected block view {name}: {ref.shape}, "
++                                             f"{ref.stride()}, {ref.storage_offset()}, {slab.nbytes()}, {size}, {width}")
++            if storage is None or width * n != size:
++                raise ValueError("No valid device slab")
++            rows = torch.empty(0, device=ref.device, dtype=torch.int8).set_(
++                storage, 0, (n, width), (width, 1)
++            )
++            self._init_worker(CanonicalKVCaches(
++                [CanonicalKVCacheTensor(rows, width)],
++                [[CanonicalKVCacheRef(0, width)] for _ in selected_groups],
++            ))
++            print("STATE_TIER_READY", n, width, len(selected_groups), flush=True)
++            return
++
+         mappings = derive_canonical_mappings(
+             self.vllm_config, kv_cache_config, kv_caches
+         )
